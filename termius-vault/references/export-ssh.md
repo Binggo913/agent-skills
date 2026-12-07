@@ -1,101 +1,57 @@
-# Termius → OpenSSH
+# Export to OpenSSH: Termius → `.ssh`
 
-This reference owns target SSH files, reverse-only options, and Mac assessment.
-Shared live-source flags and app behavior are in
-[commands.md](commands.md#application-lifecycle-and-visual-limits).
+Covers generating OpenSSH `.ssh` files from Termius (`export-ssh`), private-key output permissions, offline conversion from saved JSON (`--from`), and macOS assessment. For shared Termius read flags and app lifecycle rules, see [commands.md](commands.md#application-lifecycle-and-gui-behavior).
 
-## Choose the actual destination
+## Select the Target `.ssh` Directory
 
-Run from the skill directory. A destination is mandatory to avoid mixing the
-WSL home with the Windows user's home:
+Run commands from `termius-vault/`. Always pass an explicit destination path so WSL `~/.ssh` and Windows `/mnt/c/Users/<WindowsUser>/.ssh` are never confused:
 
 ```bash
+# Export connection metadata to WSL OpenSSH config (no private keys written)
 scripts/termius.sh export-ssh "$HOME/.ssh"
+
+# Export connection metadata + authorized private keys to Windows OpenSSH config
 scripts/termius.sh export-ssh "/mnt/c/Users/<WindowsUser>/.ssh" --platform windows --keys
 ```
 
-Replace `<WindowsUser>` with the intended Windows account. These are separate
-task examples, not a sequence. Default: write connection metadata only.
-`--keys` explicitly authorizes saving host-linked private keys. Without it, key-based entries report that IdentityFile
-still needs configuring. Login passwords and stored key passphrases are never
-written; encrypted key contents remain encrypted and authentication may prompt.
-No SSH connection is attempted.
+- **Metadata by default**: Without `--keys`, only host connection settings are written, and key-backed hosts report that `IdentityFile` still needs configuration.
+- **Authorized key export (`--keys`)**: Explicitly authorizes writing host-linked private keys to disk. Login passwords and key passphrases are never written to OpenSSH files; encrypted private keys remain encrypted.
+- **Filtering & dry runs**: `--only` and `--exclude` accept repeatable or comma-separated host-label globs. `--dry-run` previews `added` and `skipped` hosts without creating directories or modifying files.
+- **Single streaming read**: Reading from live Termius streams vault JSON directly into the writer without creating an intermediate plaintext dump on disk, and treats Termius strictly as a read source.
 
-`--only` / `--exclude` are repeatable/comma-separated label glob filters.
-`--dry-run` reports additions/skips without creating any target directory or
-files. Use it when a destination comparison is useful, not as a mandatory step.
-A live-source export reads Termius once and streams JSON directly to the writer;
-it does not create an intermediate plaintext vault dump. That source read follows the shared lifecycle above; writing SSH files does
-not turn it into a Termius record write.
+## Generated File Layout & Safety Rules
 
-## File behavior
+- **Non-destructive `Include`**: Existing `config` blocks stay intact. The writer prepends a single quoted absolute `Include` pointing to `config.termius` and writes generated host blocks there so trailing `Host *` defaults in `config` continue to work. Hosts whose aliases already exist in `config` are skipped.
+- **Alias sanitization**: Termius labels are sanitized into valid SSH aliases; duplicate sanitized names within the same export receive numeric suffixes.
+- **Content-addressed key files**: Authorized keys are written to `termius_keys/key_<content-hash>`. Re-running reuses identical key files and refuses to overwrite a file whose contents differ. Only keys linked to newly added, non-excluded hosts are written.
+- **Idempotent backups**: Before modifying an existing SSH config file, the writer saves a private `*.backup-*` copy. No-op runs create neither duplicate entries nor extra backup files. Subsequent changes in Termius do not overwrite existing OpenSSH entries.
+- **Filesystem permissions**:
+  - *POSIX (`linux` / WSL)*: Directories use `0700`; config, key, and backup files use `0600`.
+  - *Windows (`--platform windows`)*: Empty staged files are locked down to the current Windows user's ACL via a hidden PowerShell helper **before** secret material is written (WSL `chmod` alone does not enforce Windows NTFS ACLs).
+- **Concurrency & symlink guards**: A `.termius-vault-export.lock` file prevents concurrent writers (remove a stale lock only after verifying no export is active). Symlinked target directories are rejected; pass the real target path instead.
 
-- Keep existing connection blocks intact. Prepend a single quoted, absolute
-  Include for `config.termius`; put generated hosts there. Generic `Host *`
-  defaults remain usable. Existing aliases/specific Host patterns are skipped.
-- Sanitize labels into SSH aliases; collisions within the source get suffixes.
-  Returning `added` / `skipped` labels is the local result, not a login test.
-- Save authorized keys under `termius_keys/key_<content-hash>`; repeated runs
-  reuse matching contents. Never replace a key containing different data.
-  Only keys for new, kept hosts are considered. Unreferenced keys are not copied.
-- Before changing existing config files, retain private `*.backup-*` copies.
-  Repeating the same export does not duplicate hosts/includes or create backups
-  for a no-op. Existing records are not updated when Termius changes.
-- POSIX output: new directories 700, keys/config/backups 600. Windows output:
-  secure empty staged files using the current Windows user's ACL **before**
-  writing credentials, with one hidden PowerShell helper. WSL chmod is not used
-  as a substitute for Windows ACLs. Existing personal-key contents are untouched.
-- `.termius-vault-export.lock` in the target avoids concurrent skill writers;
-  remove a stale lock only after
-  confirming no writer remains. A failure can leave partial additions; backups
-  are retained, not automatically restored. Symlink targets are refused; use the
-  explicit real destination instead.
+**Scope of exported fields**: Migrates address, port, username, and a single host-linked private key. Passwords, `known_hosts`, host groups, proxy/jump rules, certificates, and PPK keys requiring format conversion are not migrated.
 
-The reverse mapping covers address, port, username and a host-linked key.
-Passwords, known_hosts, groups, proxy/jump rules, certificates and unrelated
-Termius-specific settings are not migrated. Unsupported private-key formats
-such as PPK need separate conversion. Collision detection is conservative, not
-full OpenSSH conditional evaluation: complex existing Include/Match rules need
-agent assessment.
-
-## Saved JSON and portable writer
+## Offline Export from Saved JSON (`--from`)
 
 ```bash
-# Explicit sensitive export: keys, but no login passwords or passphrases.
-# Store/transfer only with authorization and private file permissions.
-scripts/termius.sh export --keys
+# 1. Export vault JSON with linked keys (requires user authorization; omits passwords/passphrases)
+scripts/termius.sh export --keys > /path/to/private-export.json
 
-# Existing authorized JSON: no Windows interop or Termius startup is needed.
-scripts/termius.sh export-ssh "<target-.ssh-dir>" --from "<private-export.json>" --keys
-# Equivalent pure-Python entrypoint:
-python3 scripts/vault_to_ssh.py "<target-.ssh-dir>" --from "<private-export.json>" --keys
+# 2. Convert saved JSON into OpenSSH config without starting Termius or WSL interop
+scripts/termius.sh export-ssh "<target-.ssh-dir>" --from "/path/to/private-export.json" --keys
+# Equivalent pure-Python command:
+python3 scripts/vault_to_ssh.py "<target-.ssh-dir>" --from "/path/to/private-export.json" --keys
 ```
 
-A normal redacted `export` suffices for metadata-only migration. JSON from
-`export --secrets` is also accepted, but passwords are discarded; prefer
-`export --keys` when only keys are required. Do not put exported JSON in Git.
-The writer does not delete a user-supplied source file; handle its retention
-according to the user's intent. File references in the generated config are
-absolute: stage/copy files only if the agent also adapts their destination paths.
+- For metadata-only config generation, an ordinary redacted `scripts/termius.sh export` JSON is sufficient.
+- JSON produced by `export --secrets` is also accepted, though passwords and passphrases are always stripped from OpenSSH output.
+- Never commit exported JSON to Git. Note that `Include` and `IdentityFile` paths written into `config.termius` are absolute paths for `<target-.ssh-dir>`.
 
-## macOS: theoretical; assess the actual machine
+## macOS Support Assessment
 
-macOS has a Unix-style `.ssh`, so the POSIX generation/permission approach is
-**theoretically reusable**, not a verified support claim. An agent must combine
-this skill with the actual source/target environment:
+macOS uses a standard POSIX `~/.ssh` layout, so `vault_to_ssh.py --platform macos` is **theoretically compatible for writing `.ssh` files**, but **has not been verified on macOS hardware**:
 
-- Confirm which machine owns Termius and which SSH home is intended. A Windows
-  or WSL path does not become a Mac path merely by selecting `--platform macos`.
-- With an already authorized export available on the Mac, the portable writer
-  can be tried with that Mac's own explicit target and `--platform macos`.
-  Assess local Python, OpenSSH, paths and permissions as needed.
-- Reading that Mac's **own Termius vault** needs different glue (Keychain,
-  `~/Library/Application Support/Termius`, native module and app/runtime paths).
-  The shipped live driver is Windows-specific. Use an existing export or adapt
-  only after checking the installed app; do not pretend cmd.exe/Credential
-  Manager works on macOS or that the native Mac path has been tested.
-- `--platform macos` emits an explicit theoretical/unverified warning. If run
-  on another OS it additionally warns that absolute paths need adaptation.
-
-Do not connect to or copy onto a remote Mac implicitly; target-machine access
-and credential transfer require the user's intended host and authorization.
+- Confirm which machine holds the Termius vault and which machine's `~/.ssh` directory is the target. Passing `--platform macos` on WSL/Linux does not rewrite local paths into macOS home paths.
+- If an authorized JSON export is already present on a Mac, `python3 scripts/vault_to_ssh.py "$HOME/.ssh" --from <export.json> --platform macos` can be evaluated after checking local Python, OpenSSH, and file permissions.
+- **Live vault reading on macOS is not implemented**: the shipped controller relies on Windows Credential Manager, `%APPDATA%\Termius`, and `win-x64/termius.node`. Reading a native macOS Termius installation would require macOS Keychain integration and `~/Library/Application Support/Termius` paths—do not assume the Windows bridge works on macOS.
